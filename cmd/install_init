@@ -1,0 +1,85 @@
+#!/bin/bash
+# 安装前检查：确认运行环境可用，并接管旧的温控方案。
+#
+# 为什么必须接管：拾光坞 G2 的风扇只有一套 EC 寄存器（0x2F1 / 0x1807 / 0x1809），
+# 任何两个程序同时写就会互相覆盖，表现为转速每隔几十秒跳一次。
+# G2 刷 fnOS 后常见的旧方案有两种，都要在安装本应用前停掉：
+#   1. /usr/local/bin/fan_control.sh + fan-control.service（社区脚本，本项目最早也用过）
+#   2. 早期 fpk「fan-control」应用（/vol1/@appcenter/fan-control/server.py，端口 8790）
+#
+# 注意：只停不删。旧文件原样保留，用户随时可以改回去。
+
+log() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null
+    fi
+}
+
+find_python() {
+    local candidate
+    for candidate in \
+        /var/apps/python312/target/bin/python3 \
+        /usr/bin/python3 \
+        /usr/local/bin/python3 \
+        /bin/python3 \
+        python3
+    do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+                printf '%s' "$candidate"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+PY=$(find_python) || {
+    log "未找到 Python 3.8+ 解释器。请先在飞牛应用中心安装 python312，然后重新安装本应用。"
+    exit 1
+}
+
+if [ ! -e /dev/port ]; then
+    log "提示：当前系统没有 /dev/port（内核未启用 CONFIG_DEVPORT）。"
+    log "本应用将回退到通用 hwmon PWM 后端；若你的设备是拾光坞 G2，请确认内核配置。"
+fi
+
+# ---------------------------------------------------------------- 接管旧方案
+# 判断依据用 systemctl cat / 进程探测，而不是标记文件：
+# 用户可能手工启用过旧服务，标记文件不可信。
+
+LEGACY_UNIT="fan-control.service"
+
+if systemctl cat "$LEGACY_UNIT" >/dev/null 2>&1; then
+    if systemctl is-active --quiet "$LEGACY_UNIT" 2>/dev/null; then
+        log "检测到旧温控服务 $LEGACY_UNIT 正在运行，正在停止（本应用将接管风扇）"
+        systemctl stop "$LEGACY_UNIT" >/dev/null 2>&1
+    fi
+    if systemctl is-enabled --quiet "$LEGACY_UNIT" 2>/dev/null; then
+        log "正在禁用 $LEGACY_UNIT 的开机自启，避免重启后与本应用争抢 EC"
+        systemctl disable "$LEGACY_UNIT" >/dev/null 2>&1
+    fi
+    if systemctl is-active --quiet "$LEGACY_UNIT" 2>/dev/null; then
+        log "警告：$LEGACY_UNIT 未能停止，安装后风扇转速可能与预期不一致。"
+        log "可手动执行：systemctl stop $LEGACY_UNIT && systemctl disable $LEGACY_UNIT"
+    else
+        log "旧服务已停用（脚本与 unit 文件保留在原处，未删除）"
+    fi
+fi
+
+# 早期 fpk 应用可能残留进程（应用目录删了但进程还在跑）
+if pgrep -f "/vol1/@appcenter/fan-control/server.py" >/dev/null 2>&1; then
+    log "检测到旧应用 fan-control 的进程仍在运行，正在停止"
+    pkill -f "/vol1/@appcenter/fan-control/server.py" 2>/dev/null
+    sleep 2
+    if pgrep -f "/vol1/@appcenter/fan-control/server.py" >/dev/null 2>&1; then
+        log "警告：旧应用进程未能停止，请在应用中心手动停止或卸载「风扇控制」"
+    fi
+fi
+
+# 只提示、不动手：两个应用同时装着时容易装错图标
+if [ -d /var/apps/fan-control ]; then
+    log "提示：系统里仍安装着旧的「风扇控制」应用，建议在应用中心卸载它，避免重复控制。"
+fi
+
+exit 0

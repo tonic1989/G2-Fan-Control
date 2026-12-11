@@ -1,0 +1,17 @@
+appname               = g2fan
+version               = 1.2.1
+display_name          = 风扇与指示灯
+desc                  = 原生驱动拾光坞 G2 内置 EC：温控曲线自动调速、手动与全速模式、多层安全保护、Web 管理界面，并支持电源指示灯常亮/常灭，无需厂商二进制。桌面图标走飞牛统一网关，点开即在桌面窗口内使用。
+platform              = x86
+source                = thirdparty
+maintainer            = tonic1989
+maintainer_url        = https://github.com/tonic1989/G2-Fan-Control
+distributor           = tonic1989
+os_min_version        = 1.2.0
+desktop_uidir         = ui
+desktop_applaunchname = g2fan.main
+ctl_stop              = true
+service_port          = 8798
+checkport             = false
+disable_authorization_path = true
+changelog             = v1.2.1 应用信息改为开发者 tonic1989 与项目仓库地址；v1.2.0 桌面入口改走飞牛统一网关（/app/g2fan），点图标在桌面窗口内打开，反代与域名访问不再依赖直连端口；v1.1.0 新增电源指示灯控制（跟随固件/常亮/常灭）；安装时自动停用并接管旧的 fan-control 应用，可自动迁移其温控参数。

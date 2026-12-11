@@ -1,0 +1,148 @@
+#!/bin/bash
+# 安装后初始化：写配置（含旧方案参数迁移）、修正目录属主。
+#
+# 说明：应用以 root 启动（需要打开 /dev/port），但守护进程随后会降权到包用户。
+# 因此必须把应用数据目录交给包用户，否则降权后无法保存配置与快照。
+
+PKGVAR="${TRIM_PKGVAR:-/tmp/g2fan}"
+PKGETC="${TRIM_PKGETC:-/tmp/g2fan-etc}"
+CONFIG_FILE="$PKGVAR/config.json"
+
+# 旧方案参数来源：早期 fpk「fan-control」应用的应用数据目录
+LEGACY_CONFIG="/vol1/@appdata/fan-control/config.json"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$PKGVAR/info.log" 2>/dev/null
+}
+
+mkdir -p "$PKGVAR" "$PKGETC" 2>/dev/null
+
+PY=""
+for candidate in /var/apps/python312/target/bin/python3 /usr/bin/python3 python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then PY="$candidate"; break; fi
+done
+
+if [ -n "$PY" ]; then
+    # 向导值通过环境变量传入，避免出现在进程命令行里
+    "$PY" - "$CONFIG_FILE" "$LEGACY_CONFIG" <<'PYEOF'
+import json, os, sys
+
+path = sys.argv[1]
+legacy_path = sys.argv[2] if len(sys.argv) > 2 else ""
+
+cfg = {}
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, ValueError):
+        cfg = {}
+
+fresh = not cfg          # 全新安装（无既有配置）才做迁移，升级不覆盖用户调好的曲线
+migrated = False
+migrated_note = ""
+
+
+def _num(src, key, default, lo, hi):
+    try:
+        v = float(src.get(key, default))
+    except (TypeError, ValueError):
+        v = float(default)
+    return max(lo, min(hi, v))
+
+
+# ---------------------------------------------------------------- 迁移旧参数
+# 旧应用是「CPU 基准/上限 + 硬盘基准/上限 + 权重」的加权线性模型；
+# 本应用是单条「温度->转速」曲线。映射方式：以旧 CPU 段为骨架，
+# 基准温度以下走旧的最小转速，上限温度拉满，上下各留 10°C 平台段。
+if fresh and legacy_path and os.path.exists(legacy_path):
+    try:
+        with open(legacy_path, encoding="utf-8") as fh:
+            old = json.load(fh)
+        if isinstance(old, dict):
+            cpu_base = _num(old, "cpu_base", 55, 0, 110)
+            cpu_max = _num(old, "cpu_max", 75, cpu_base + 1, 120)
+            lo = int(_num(old, "min_speed", 20, 0, 100))
+            hi = int(_num(old, "max_speed", 100, lo, 100))
+            curve = [
+                {"temp": int(max(20, cpu_base - 10)), "speed": lo},
+                {"temp": int(cpu_base), "speed": lo},
+                {"temp": int(cpu_max), "speed": hi},
+                {"temp": int(min(110, cpu_max + 10)), "speed": hi},
+            ]
+            # 去重（基准与平台段温度可能撞）
+            seen = {}
+            for p in curve:
+                seen[p["temp"]] = p
+            curve = [seen[t] for t in sorted(seen)]
+            cfg["curve"] = curve
+            cfg["mode"] = "auto"
+            cfg["temp_source"] = "cpu"
+            cfg["min_speed"] = lo
+            cfg["max_speed"] = hi
+            cfg.setdefault("interval", int(_num(old, "interval", 5, 1, 300)))
+            migrated = True
+            migrated_note = ("已迁移旧应用参数：CPU %.0f→%.0f°C 线性，转速 %d→%d%%，"
+                             "采样 %s 秒"
+                             % (cpu_base, cpu_max, lo, hi, cfg.get("interval")))
+    except (OSError, ValueError) as exc:
+        migrated_note = "旧配置读取失败，跳过迁移：%s" % exc
+
+# ---------------------------------------------------------------- 向导值
+mode = (os.environ.get("wizard_mode") or "").strip()
+if mode in ("default", "auto", "manual", "full"):
+    # 迁移来的曲线很有价值：用户没在向导里明确改选时不要被默认值冲掉
+    if not (migrated and mode == "default"):
+        cfg["mode"] = mode
+
+raw_speed = (os.environ.get("wizard_manual_speed") or "").strip()
+if raw_speed.isdigit():
+    cfg["manual_speed"] = max(10, min(100, int(raw_speed)))
+
+led = (os.environ.get("wizard_led") or "").strip()
+if led in ("follow", "on", "off"):
+    cfg["led_mode"] = led
+cfg.setdefault("led_mode", "follow")
+
+# 密码只在用户确实填写时写入，避免空值覆盖已设置的密码
+password = os.environ.get("wizard_password")
+if password:
+    cfg["password"] = password
+
+# 端口必须与 app/ui/config 中桌面入口声明的端口一致，
+# 否则应用中心图标会指向一个没人监听的端口。
+cfg.setdefault("port", 8798)
+cfg.setdefault("bind", "0.0.0.0")
+
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2, ensure_ascii=False)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(tmp, path)
+os.chmod(path, 0o600)
+print(f"config written: {path}")
+if migrated_note:
+    print("MIGRATE: " + migrated_note)
+PYEOF
+    log_msg "已写入初始配置"
+else
+    log_msg "WARN: 未找到 Python，跳过初始配置写入"
+fi
+
+# 数据目录交给包用户：守护进程降权后仍需写入配置与 EC 快照
+if [ -n "${TRIM_USERNAME:-}" ] && [ -n "${TRIM_GROUPNAME:-}" ]; then
+    chown -R "$TRIM_USERNAME:$TRIM_GROUPNAME" "$PKGVAR" "$PKGETC" 2>/dev/null
+    log_msg "已将 $PKGVAR / $PKGETC 属主设为 $TRIM_USERNAME:$TRIM_GROUPNAME"
+else
+    log_msg "WARN: 未取得包用户名，跳过 chown"
+fi
+
+# 确保脚本可执行
+APPDEST="${TRIM_APPDEST:-/var/apps/g2fan/target}"
+chmod +x "$APPDEST/server/g2fan-run.py" 2>/dev/null
+
+exit 0

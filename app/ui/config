@@ -1,0 +1,22 @@
+{
+    ".url": {
+        "g2fan.main": {
+            "title": "风扇与指示灯",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "gatewaySocket": "app.sock",
+            "gatewayPrefix": "/app/g2fan",
+            "url": "/app/g2fan/",
+            "width": 1100,
+            "height": 860,
+            "allUsers": true,
+            "control": {
+                "accessPerm": "editable",
+                "portPerm": "hidden",
+                "pathPerm": "hidden",
+                "fullUrlPerm": "hidden"
+            }
+        }
+    }
+}
